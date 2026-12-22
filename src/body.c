@@ -2303,16 +2303,8 @@ void b3Body_Disable( b3BodyId bodyId )
 	world->locked = false;
 }
 
-void b3Body_Enable( b3BodyId bodyId )
+static void b3EnableBody( b3World* world, b3BodyId bodyId, int* pending )
 {
-	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
-	if ( world == NULL )
-	{
-		return;
-	}
-
-	B3_REC( world, BodyEnable, bodyId );
-
 	b3Body* body = b3GetBodyFullId( world, bodyId );
 	if ( body->setIndex != b3_disabledSet )
 	{
@@ -2329,14 +2321,24 @@ void b3Body_Enable( b3BodyId bodyId )
 
 	// Add shapes to broad-phase
 	b3BodyType proxyType = body->type;
-	bool forcePairCreation = true;
+	int* batch = pending != NULL && pending[proxyType] >= 0 ? pending + proxyType : NULL;
 	int shapeId = body->headShapeId;
 	while ( shapeId != B3_NULL_INDEX )
 	{
 		b3Shape* shape = b3Array_Get( world->shapes, shapeId );
 		shapeId = shape->nextShapeId;
-
-		b3CreateShapeProxy( world, shape, proxyType, transform, forcePairCreation );
+		if ( batch == NULL )
+		{
+			b3CreateShapeProxy( world, shape, proxyType, transform, true );
+		}
+		else
+		{
+			b3AABB* bounds = world->fatAABBs.data + shape->id;
+			b3UpdateShapeAABBs( shape, bounds, transform, proxyType );
+			int proxy = b3AddTreeProxy( world->broadPhase.trees + proxyType, ( *batch )++, *bounds,
+										shape->filter.categoryBits, shape->id );
+			shape->proxyKey = B3_PROXY_KEY( proxy, proxyType );
+		}
 	}
 
 	if ( setId != b3_staticSet )
@@ -2389,6 +2391,81 @@ void b3Body_Enable( b3BodyId bodyId )
 		if ( jointSetId != b3_staticSet )
 		{
 			b3LinkJoint( world, joint );
+		}
+	}
+}
+
+void b3Body_Enable( b3BodyId bodyId )
+{
+	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	B3_REC( world, BodyEnable, bodyId );
+
+	b3EnableBody( world, bodyId, NULL );
+	b3ValidateSolverSets( world );
+}
+
+void b3World_EnableBodies( b3WorldId worldId, const b3BodyId* bodies, int count )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL || count <= 0 )
+	{
+		return;
+	}
+
+	// Recordings replay individual enables. Preserve their exact tree topology.
+	if ( world->recording != NULL )
+	{
+		for ( int i = 0; i < count; ++i )
+		{
+			B3_ASSERT( bodies[i].world0 == worldId.index1 - 1 );
+			b3Body_Enable( bodies[i] );
+		}
+		return;
+	}
+
+	int incoming[b3_bodyTypeCount] = { 0 };
+	for ( int i = 0; i < count; ++i )
+	{
+		B3_ASSERT( bodies[i].world0 == worldId.index1 - 1 );
+		b3Body* body = b3ReadBodyFullId( world, bodies[i] );
+		if ( body->setIndex == b3_disabledSet )
+		{
+			// Duplicate ids are allowed. Bound their reservation by the available shapes.
+			int type = body->type;
+			int remaining = world->shapes.count - world->broadPhase.trees[type].proxyCount - incoming[type];
+			incoming[type] += b3MinInt( body->shapeCount, remaining );
+		}
+	}
+
+	// Rebuilding walks the existing tree too. Keep incremental insertion for
+	// small additions, independently for each body type.
+	int pending[b3_bodyTypeCount];
+	for ( int type = 0; type < b3_bodyTypeCount; ++type )
+	{
+		b3DynamicTree* tree = world->broadPhase.trees + type;
+		pending[type] = -1;
+		if ( incoming[type] >= b3MaxInt( 64, tree->proxyCount / 4 ) )
+		{
+			b3ReserveTreeBatch( tree, incoming[type] );
+			pending[type] = 0;
+		}
+	}
+
+	for ( int i = 0; i < count; ++i )
+	{
+		b3EnableBody( world, bodies[i], pending );
+	}
+
+	for ( int type = 0; type < b3_bodyTypeCount; ++type )
+	{
+		if ( pending[type] > 0 )
+		{
+			b3FinishTreeBatch( world->broadPhase.trees + type, pending[type] );
 		}
 	}
 

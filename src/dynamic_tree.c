@@ -21,6 +21,23 @@ _Static_assert( B3_ROOT_NODE == 0, "bad root" );
 _Static_assert( sizeof( b3TreeNode ) == 32, "expected size" );
 _Static_assert( sizeof( b3TreeProxy ) == 24, "expected size" );
 
+static void b3ReserveNodes( b3DynamicTree* tree, int required )
+{
+	if ( required > tree->nodeCapacity )
+	{
+		int oldCapacity = tree->nodeCapacity;
+		int newCapacity = b3MaxInt( required, oldCapacity + ( oldCapacity >> 1 ) );
+		newCapacity += newCapacity & 1;
+		tree->nodes = B3_GROW_ZERO( tree->nodes, oldCapacity, newCapacity );
+		tree->parents = B3_GROW_ZERO( tree->parents, oldCapacity, newCapacity );
+		tree->nodeCapacity = newCapacity;
+
+		// The spare has to match, the rebuild allocates it again.
+		b3Free( tree->swapNodes, oldCapacity * sizeof( b3TreeNode ) );
+		tree->swapNodes = NULL;
+	}
+}
+
 // The free sibling pair list is chained through the parent index of their first node. A pair comes from the
 // free list when there is one and from the bump pointer otherwise. A rebuild empties the free list, so
 // allocations can just bump.
@@ -35,19 +52,7 @@ static int b3AllocateSiblingPair( b3DynamicTree* tree )
 	}
 
 	// Extend the bump allocator if needed.
-	if ( tree->nodeEnd + 2 > tree->nodeCapacity )
-	{
-		int oldCapacity = tree->nodeCapacity;
-		int newCapacity = oldCapacity + ( oldCapacity >> 1 );
-		newCapacity += newCapacity & 1;
-		tree->nodes = B3_GROW_ZERO( tree->nodes, oldCapacity, newCapacity );
-		tree->parents = B3_GROW_ZERO( tree->parents, oldCapacity, newCapacity );
-		tree->nodeCapacity = newCapacity;
-
-		// The spare has to match, the rebuild allocates it again.
-		b3Free( tree->swapNodes, oldCapacity * sizeof( b3TreeNode ) );
-		tree->swapNodes = NULL;
-	}
+	b3ReserveNodes( tree, tree->nodeEnd + 2 );
 
 	int pair = tree->nodeEnd;
 	tree->nodeEnd += 2;
@@ -1861,25 +1866,8 @@ static void b3BuildTree( b3DynamicTree* tree, int leafCount )
 	}
 }
 
-// Rebuild the stale parts of the tree. The entire tree is put into DFS order. This makes
-// refitting much faster. This is done async with threading, so the cost is hidden.
-// Not safe to access tree during this operation.
-int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
+static void b3ReserveRebuild( b3DynamicTree* tree, int proxyCount )
 {
-	int proxyCount = tree->proxyCount;
-	if ( proxyCount == 0 )
-	{
-		return 0;
-	}
-
-	// An unordered tree is rebuilt even when nothing moved, the sweep refit needs the order
-	const b3TreeNode* nodes = tree->nodes;
-	const b3TreeNode* root = nodes + B3_ROOT_NODE;
-	if ( fullBuild == false && b3IsNodeMoved( root ) == false && tree->dfsOrdered )
-	{
-		return 0;
-	}
-
 	if ( tree->swapNodes == NULL )
 	{
 		tree->swapNodes = b3AllocZero( tree->nodeCapacity * sizeof( b3TreeNode ) );
@@ -1907,6 +1895,55 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 #endif
 		tree->rebuildCapacity = newCapacity;
 	}
+}
+
+// The first slots of the normal rebuild scratch hold the incoming leaves.
+// The original tree stays intact until we gather its leaves after them.
+void b3ReserveTreeBatch( b3DynamicTree* tree, int count )
+{
+	int total = tree->proxyCount + count;
+	b3ReserveNodes( tree, 2 * total );
+	b3ReserveRebuild( tree, total );
+}
+
+int b3AddTreeProxy( b3DynamicTree* tree, int index, b3AABB aabb, uint64_t categoryBits, int shapeIndex )
+{
+	B3_ASSERT( 0 <= index && index < tree->rebuildCapacity );
+	B3_VALIDATE( b3IsValidAABB( aabb ) );
+	int proxyId = b3AllocateProxy( tree );
+	tree->proxies[proxyId].categoryBits = categoryBits;
+	tree->proxies[proxyId].userData = shapeIndex;
+	// Enabling a body always requests contact creation, even for static shapes.
+	tree->leafNodes[index] = b3MakeLeafNode( aabb, proxyId, shapeIndex, true );
+	tree->leafIndices[index] = index;
+#if B3_TREE_HEURISTIC == 0
+	tree->leafCenters[index] = b3AABB_Center( aabb );
+#else
+	tree->leafBoxes[index] = aabb;
+#endif
+	return proxyId;
+}
+
+// Rebuild the stale parts of the tree. The entire tree is put into DFS order. This makes
+// refitting much faster. This is done async with threading, so the cost is hidden.
+// Not safe to access tree during this operation.
+static int b3RebuildTree( b3DynamicTree* tree, bool fullBuild, int added )
+{
+	int proxyCount = tree->proxyCount;
+	if ( proxyCount == 0 )
+	{
+		return 0;
+	}
+
+	// An unordered tree is rebuilt even when nothing moved, the sweep refit needs the order
+	const b3TreeNode* nodes = tree->nodes;
+	const b3TreeNode* root = nodes + B3_ROOT_NODE;
+	if ( fullBuild == false && b3IsNodeMoved( root ) == false && tree->dfsOrdered )
+	{
+		return 0;
+	}
+
+	b3ReserveRebuild( tree, proxyCount );
 
 	int* leafIndices = tree->leafIndices;
 	b3TreeNode* leaves = tree->leafNodes;
@@ -1919,28 +1956,28 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 	// Gather build leaves. A marked internal node is descended and abandoned in the old array.
 	// Everything else is a build leaf, kept subtrees included. A leaf root, or an unmarked root
 	// on an unordered array, is the one build leaf.
-	int leafCount = 0;
+	int leafCount = added;
 	int stack[B3_TREE_STACK_SIZE];
 	int stackCount = 0;
 	if ( b3IsLeaf( root ) == false && ( fullBuild || b3IsNodeMoved( root ) ) )
 	{
 		stack[stackCount++] = b3GetLeftChild( root );
 	}
-	else
+	else if ( b3IsEmptyNode( root ) == false )
 	{
 		b3TreeNode node = *root;
 		if ( fullBuild == false )
 		{
 			node.flagIndex &= ~B3_MOVED_NODE;
 		}
-		leafIndices[0] = 0;
-		leaves[0] = node;
+		leafIndices[leafCount] = leafCount;
+		leaves[leafCount] = node;
 #if B3_TREE_HEURISTIC == 0
-		leafCenters[0] = b3AABB_Center( node.aabb );
+		leafCenters[leafCount] = b3AABB_Center( node.aabb );
 #else
-		leafBoxes[0] = node.aabb;
+		leafBoxes[leafCount] = node.aabb;
 #endif
-		leafCount = 1;
+		leafCount += 1;
 	}
 
 	while ( stackCount > 0 )
@@ -1989,6 +2026,18 @@ int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
 	}
 
 	return leafCount;
+}
+
+int b3DynamicTree_Rebuild( b3DynamicTree* tree, bool fullBuild )
+{
+	return b3RebuildTree( tree, fullBuild, 0 );
+}
+
+void b3FinishTreeBatch( b3DynamicTree* tree, int added )
+{
+	int count = b3RebuildTree( tree, true, added );
+	B3_ASSERT( count == tree->proxyCount );
+	B3_UNUSED( count );
 }
 
 // Set the moved flag on the ancestors of the proxy. Serial use case.

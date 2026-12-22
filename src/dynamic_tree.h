@@ -79,6 +79,12 @@ static inline bool b3NeedsRebuild( const b3DynamicTree* tree )
 	return b3IsNodeMoved( tree->nodes + B3_ROOT_NODE ) || tree->dfsOrdered == false;
 }
 
+// No other tree operations between reserve and finish. The batch writes
+// consecutively numbered leaves into the tree's rebuild scratch.
+void b3ReserveTreeBatch( b3DynamicTree* tree, int count );
+int b3AddTreeProxy( b3DynamicTree* tree, int index, b3AABB aabb, uint64_t categoryBits, int shapeIndex );
+void b3FinishTreeBatch( b3DynamicTree* tree, int added );
+
 int b3CreateTreeProxyInternal( b3DynamicTree* tree, b3AABB aabb, uint64_t categoryBits, uint64_t userData, bool markMoved );
 void b3DynamicTree_MoveProxyInternal( b3DynamicTree* tree, int proxyId, b3AABB aabb, bool markMoved );
 

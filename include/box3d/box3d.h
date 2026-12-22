@@ -802,6 +802,10 @@ B3_API void b3Body_Disable( b3BodyId bodyId );
 /// Enable a body by adding it to the simulation. This is expensive.
 B3_API void b3Body_Enable( b3BodyId bodyId );
 
+/// Enable a group of live bodies in this world. Already enabled bodies are ignored.
+/// Large additions build the affected broad-phase trees once. Query order may change.
+B3_API void b3World_EnableBodies( b3WorldId worldId, const b3BodyId* bodies, int count );
+
 /// Set the motion locks on this body.
 B3_API void b3Body_SetMotionLocks( b3BodyId bodyId, b3MotionLocks locks );
 

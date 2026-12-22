@@ -646,8 +646,62 @@ static int SleepTimeOnSleepingBody( void )
 	return 0;
 }
 
+static int EnableBodies( void )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId world = b3CreateWorld( &worldDef );
+	b3BodyDef def = b3DefaultBodyDef();
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3BoxHull box = b3MakeCubeHull( 0.4f );
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	b3Vec3 down = { 0, -4, 0 };
+
+	// Start with a single static leaf and empty kinematic and dynamic trees.
+	b3BodyId base = b3CreateBody( world, &def );
+	b3ShapeId first = b3CreateHullShape( base, &shapeDef, &box.base );
+	enum { count = 300 };
+	b3BodyId bodies[count + 2];
+	b3ShapeId shapes[count];
+	def.isEnabled = false;
+	for ( int i = 0; i < count; ++i )
+	{
+		def.type = (b3BodyType)( i % b3_bodyTypeCount );
+		def.position = (b3Pos){ i + 1, 0, 0 };
+		bodies[i] = b3CreateBody( world, &def );
+		shapes[i] = b3CreateHullShape( bodies[i], &shapeDef, &box.base );
+	}
+	bodies[count] = bodies[0];
+	bodies[count + 1] = base;
+	ENSURE( b3World_CastRayClosest( world, (b3Pos){ 1, 2, 0 }, down, filter ).hit == false );
+	b3World_EnableBodies( world, bodies, count + 2 );
+	b3RayResult hit = b3World_CastRayClosest( world, (b3Pos){ 0, 2, 0 }, down, filter );
+	ENSURE( B3_ID_EQUALS( hit.shapeId, first ) );
+	for ( int i = 0; i < count; ++i )
+	{
+		hit = b3World_CastRayClosest( world, (b3Pos){ i + 1, 2, 0 }, down, filter );
+		ENSURE( hit.hit && B3_ID_EQUALS( hit.shapeId, shapes[i] ) );
+	}
+
+	// Reuse freed proxy slots in an existing tree. Exercise both insertion paths.
+	for ( int i = 0; i < count; i += 3 )
+	{
+		b3Body_Disable( bodies[i] );
+	}
+	b3World_EnableBodies( world, bodies, 1 );
+	b3World_EnableBodies( world, bodies, count );
+	b3Body_SetTransform( bodies[3], (b3Pos){ -5, 0, 0 }, b3Quat_identity );
+	b3DestroyBody( bodies[4] );
+	b3World_Step( world, 1.0f / 60.0f, 4 );
+	hit = b3World_CastRayClosest( world, (b3Pos){ -5, 2, 0 }, down, filter );
+	ENSURE( hit.hit && B3_ID_EQUALS( hit.shapeId, shapes[3] ) );
+	ENSURE( b3World_CastRayClosest( world, (b3Pos){ 5, 2, 0 }, down, filter ).hit == false );
+	b3DestroyWorld( world );
+	return 0;
+}
+
 int BodyTest( void )
 {
+	RUN_SUBTEST( EnableBodies );
 	RUN_SUBTEST( SleepTimeSync );
 	RUN_SUBTEST( SleepTimeOnSleepingBody );
 	RUN_SUBTEST( ForcedSleepAfterDisable );
